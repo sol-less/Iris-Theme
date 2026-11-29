@@ -75,11 +75,16 @@ QString evalToken(const QString& expr, const ThemeData& d, const QString& defMod
     for (const QString& f : std::as_const(segs)) {
         const QString filter = f.trimmed();
         const int colon = filter.indexOf(':');
-        const QString name = (colon < 0 ? filter : filter.left(colon)).trimmed();
-        const QString arg = colon < 0 ? QString() : filter.mid(colon + 1).trimmed();
-        if (!applyFilter(&c, name, arg)) {
-            *warn = QStringLiteral("unknown filter \"%1\"").arg(name);
-            return {};
+        const int paren = filter.indexOf('(');
+        QString name, arg;
+        if (paren >= 0 && (colon < 0 || paren < colon)) {
+            name = filter.left(paren).trimmed();
+            arg = filter.mid(paren + 1);
+            if (arg.endsWith(')')) arg.chop(1);
+            arg = arg.trimmed();
+        } else {
+            name = (colon < 0 ? filter : filter.left(colon)).trimmed();
+            arg = colon < 0 ? QString() : filter.mid(colon + 1).trimmed();
         }
     }
 

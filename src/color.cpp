@@ -179,6 +179,137 @@ std::optional<QRgb> solveJ(double hueRad, double chroma, double y) {
     return std::nullopt;
 }
 
+using Vec3 = std::array<double, 3>;
+
+double linearizeUnit(double c) {   // 0..1 -> 0..100
+    return (c <= 0.040449936 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4)) * 100.0;
+}
+double trueDelinearized(double v) {   // 0..100 -> 0..255, not rounded
+    const double n = v / 100.0;
+    return (n <= 0.0031308 ? n * 12.92 : 1.055 * std::pow(n, 1.0 / 2.4) - 0.055) * 255.0;
+}
+
+// the linear values where the rounded sRGB component steps from i to i + 1
+const std::array<double, 255>& criticalPlanes() {
+    static const std::array<double, 255> planes = [] {
+        std::array<double, 255> a{};
+        for (int i = 0; i < 255; ++i) a[i] = linearizeUnit((i + 0.5) / 255.0);
+        return a;
+    }();
+    return planes;
+}
+
+// linear sRGB -> scaled cone responses (computed from the viewing conditions, not typed in)
+const M3& scaledFromLinear() {
+    static const M3 m = [] {
+        const VC& v = vc();
+        M3 base = mul(kXyzToCam, kRgbToXyz);
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j) base[i][j] *= v.rgbD[i] * v.fl / 100.0;
+        return base;
+    }();
+    return m;
+}
+
+double hueOf(const Vec3& lin) {
+    const M3& m = scaledFromLinear();
+    double s[3];
+    for (int i = 0; i < 3; ++i) s[i] = m[i][0] * lin[0] + m[i][1] * lin[1] + m[i][2] * lin[2];
+    auto adapt = [](double c) {
+        const double af = std::pow(std::abs(c), 0.42);
+        return signum(c) * 400.0 * af / (af + 27.13);
+    };
+    const double rA = adapt(s[0]), gA = adapt(s[1]), bA = adapt(s[2]);
+    const double a = (11.0 * rA - 12.0 * gA + bA) / 11.0;
+    const double b = (rA + gA - 2.0 * bA) / 9.0;
+    return std::atan2(b, a);
+}
+
+bool inCyclicOrder(double a, double b, double c) {
+    auto san = [](double r) { return std::fmod(r + kPi * 8.0, kPi * 2.0); };
+    return san(b - a) < san(c - a);
+}
+
+Vec3 lerpPoint(const Vec3& s, double t, const Vec3& e) {
+    return {s[0] + (e[0] - s[0]) * t, s[1] + (e[1] - s[1]) * t, s[2] + (e[2] - s[2]) * t};
+}
+Vec3 setCoordinate(const Vec3& s, double coordinate, const Vec3& e, int axis) {
+    return lerpPoint(s, (coordinate - s[axis]) / (e[axis] - s[axis]), e);
+}
+bool isBounded(double x) { return 0.0 <= x && x <= 100.0; }
+
+// the n-th vertex of the cube slice at luminance y (or {-1,-1,-1} if it is outside)
+Vec3 nthVertex(double y, int n) {
+    const double kR = 0.2126, kG = 0.7152, kB = 0.0722;
+    const double coordA = n % 4 <= 1 ? 0.0 : 100.0;
+    const double coordB = n % 2 == 0 ? 0.0 : 100.0;
+    if (n < 4) {
+        const double g = coordA, b = coordB;
+        const double r = (y - g * kG - b * kB) / kR;
+        return isBounded(r) ? Vec3{r, g, b} : Vec3{-1.0, -1.0, -1.0};
+    }
+    if (n < 8) {
+        const double b = coordA, r = coordB;
+        const double g = (y - r * kR - b * kB) / kG;
+        return isBounded(g) ? Vec3{r, g, b} : Vec3{-1.0, -1.0, -1.0};
+    }
+    const double r = coordA, g = coordB;
+    const double b = (y - r * kR - g * kG) / kB;
+    return isBounded(b) ? Vec3{r, g, b} : Vec3{-1.0, -1.0, -1.0};
+}
+
+std::pair<Vec3, Vec3> bisectToSegment(double y, double targetHue) {
+    Vec3 left = {-1.0, -1.0, -1.0}, right = left;
+    double leftHue = 0, rightHue = 0;
+    bool initialized = false, uncut = true;
+    for (int n = 0; n < 12; ++n) {
+        const Vec3 mid = nthVertex(y, n);
+        if (mid[0] < 0) continue;
+        const double midHue = hueOf(mid);
+        if (!initialized) {
+            left = right = mid;
+            leftHue = rightHue = midHue;
+            initialized = true;
+            continue;
+        }
+        if (uncut || inCyclicOrder(leftHue, midHue, rightHue)) {
+            uncut = false;
+            if (inCyclicOrder(leftHue, targetHue, midHue)) { right = mid; rightHue = midHue; }
+            else { left = mid; leftHue = midHue; }
+        }
+    }
+    return {left, right};
+}
+
+// the closest in-gamut color with this luminance and hue (used when the chroma does not fit)
+Vec3 bisectToLimit(double y, double targetHue) {
+    auto [left, right] = bisectToSegment(y, targetHue);
+    double leftHue = hueOf(left);
+    const auto& planes = criticalPlanes();
+
+    for (int axis = 0; axis < 3; ++axis) {
+        if (left[axis] == right[axis]) continue;
+        int lPlane, rPlane;
+        if (left[axis] < right[axis]) {
+            lPlane = int(std::floor(trueDelinearized(left[axis]) - 0.5));
+            rPlane = int(std::ceil(trueDelinearized(right[axis]) - 0.5));
+        } else {
+            lPlane = int(std::ceil(trueDelinearized(left[axis]) - 0.5));
+            rPlane = int(std::floor(trueDelinearized(right[axis]) - 0.5));
+        }
+        for (int i = 0; i < 8; ++i) {
+            if (std::abs(rPlane - lPlane) <= 1) break;
+            const int mPlane = int(std::floor((lPlane + rPlane) / 2.0));
+            const double midCoordinate = planes[std::clamp(mPlane, 0, 254)];
+            const Vec3 mid = setCoordinate(left, midCoordinate, right, axis);
+            const double midHue = hueOf(mid);
+            if (inCyclicOrder(leftHue, targetHue, midHue)) { right = mid; rPlane = mPlane; }
+            else { left = mid; leftHue = midHue; lPlane = mPlane; }
+        }
+    }
+    return {(left[0] + right[0]) / 2.0, (left[1] + right[1]) / 2.0, (left[2] + right[2]) / 2.0};
+}
+
 // Material's "rotated hue": a different rotation per range of the source hue
 double rotated(double hue, const std::array<double, 9>& hues, const std::array<double, 9>& rot) {
     for (int i = 0; i + 1 < 9; ++i)
@@ -231,15 +362,8 @@ QRgb toRgb(double hue, double chroma, double tone) {
     const double y = yFromLstar(tone);
     if (auto exact = solveJ(rad, chroma, y)) return *exact;
 
-    // out of the sRGB gamut: keep hue and tone, lower the chroma until it fits
-    double lo = 0.0, hi = chroma;
-    QRgb best = grayFromLstar(tone);
-    for (int i = 0; i < 24; ++i) {
-        const double mid = (lo + hi) / 2.0;
-        if (auto r = solveJ(rad, mid, y)) { best = *r; lo = mid; }
-        else hi = mid;
-    }
-    return best;
+    const Vec3 lin = bisectToLimit(y, rad);
+    return qRgb(delinearize(lin[0]), delinearize(lin[1]), delinearize(lin[2]));
 }
 
 QRgb Tonal::tone(double t) const { return toRgb(hue, chroma, t); }
